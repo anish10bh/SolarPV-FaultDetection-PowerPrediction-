@@ -1,9 +1,9 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from pathlib import Path
 import numpy as np
+import pandas as pd
 import joblib
-from pydantic import BaseModel
+from pathlib import Path
 
 # ===============================
 # PATH SETUP
@@ -13,6 +13,7 @@ BASE_DIR = Path(__file__).resolve().parent
 model = joblib.load(BASE_DIR / "huber_model.pkl")
 scaler = joblib.load(BASE_DIR / "scaler.pkl")
 feature_columns = joblib.load(BASE_DIR / "feature_columns.pkl")
+residual_std = joblib.load(BASE_DIR / "residual_std.pkl")
 
 # ===============================
 # CONSTANTS
@@ -25,12 +26,12 @@ AC_MAX = 2680  # inverter rating
 # ===============================
 app = FastAPI(
     title="Solar PV AC Power Prediction API",
-    description="Predict AC Power using Linear Huber Regression",
-    version="1.0"
+    description="Huber Regression with 95% Confidence Interval",
+    version="1.1"
 )
 
 # ===============================
-# INPUT SCHEMA (RECOMMENDED)
+# INPUT SCHEMA
 # ===============================
 class PVInput(BaseModel):
     Irradiance_Wm2: float
@@ -56,6 +57,9 @@ class PVInput(BaseModel):
     AC_Voltage_V: float
     AC_Current_A: float
 
+# ===============================
+# FEATURE NAME MAPPING
+# ===============================
 FEATURE_MAP = {
     "Irradiance_Wm2": "Irradiance (W/m²)",
     "T1_C": "T1 (°C)",
@@ -78,9 +82,8 @@ FEATURE_MAP = {
     "V8_V": "V8 (V)",
     "PV_Current_A": "PV_Current (A)",
     "AC_Voltage_V": "AC Voltage (V)",
-    "AC_Current_A": "AC Current (A)"
+    "AC_Current_A": "AC Current (A)",
 }
-
 
 # ===============================
 # HEALTH CHECK
@@ -97,16 +100,36 @@ def predict_ac_power(input_data: PVInput):
     try:
         data = input_data.dict()
 
-        # Arrange in training order
-        X = np.array([
-            data[k] for k in FEATURE_MAP.keys()
-        ]).reshape(1, -1)
+        # Convert API input → training feature names
+        model_input = {
+            FEATURE_MAP[k]: data[k]
+            for k in FEATURE_MAP
+        }
 
+        # Create DataFrame with correct column order
+        X = pd.DataFrame([model_input], columns=feature_columns)
+
+        # Scale
         X_scaled = scaler.transform(X)
-        prediction = model.predict(X_scaled)[0]
-        prediction = float(np.clip(prediction, AC_MIN, AC_MAX))
 
-        return {"predicted_ac_power_watts": round(prediction, 2)}
+        # Predict
+        prediction = model.predict(X_scaled)[0]
+
+        # Confidence Interval (95%)
+        ci_margin = 1.96 * residual_std
+        lower_ci = prediction - ci_margin
+        upper_ci = prediction + ci_margin
+
+        # Physical constraints
+        prediction = float(np.clip(prediction, AC_MIN, AC_MAX))
+        lower_ci = float(np.clip(lower_ci, AC_MIN, AC_MAX))
+        upper_ci = float(np.clip(upper_ci, AC_MIN, AC_MAX))
+
+        return {
+            "predicted_ac_power_watts": round(prediction, 2),
+            "lower_95_ci": round(lower_ci, 2),
+            "upper_95_ci": round(upper_ci, 2)
+        }
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
